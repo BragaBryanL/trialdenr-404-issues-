@@ -73,6 +73,9 @@ export default function App() {
   // Form states
   const [transferForm, setTransferForm] = useState({ assetId: '', fromOffice: '', toOffice: '', transferDate: '', transferReason: '', transferredBy: '', receivedBy: '' });
   const [disposalForm, setDisposalForm] = useState({ assetId: '', disposalDate: '', disposalMethod: '', disposalReason: '', proceeds: 0, bookValueAtDisposal: 0, approvedBy: '' });
+  
+  // Monthly depreciation testing state
+  const [monthlyDepreciationDate, setMonthlyDepreciationDate] = useState(new Date().toISOString().split('T')[0]);
 
   const printRef = useRef(null);
 
@@ -1036,10 +1039,49 @@ export default function App() {
                       Delete Selected
                     </button>
                   </>
-                )}
+                )
+                }
                 <button onClick={selectAllAssets} className="bg-white/20 hover:bg-white/30 text-white px-3 py-1 rounded-full text-sm">
                   {selectedAssets.length === filteredAssets.length && filteredAssets.length > 0 ? "Deselect All" : "Select All"}
                 </button>
+                <div className="flex items-center gap-2 bg-white/20 px-3 py-1 rounded-full">
+                  <input
+                    type="date"
+                    value={monthlyDepreciationDate}
+                    onChange={async (e) => {
+                      const newDate = e.target.value;
+                      setMonthlyDepreciationDate(newDate);
+                      console.log('=== DATE CHANGE DEBUG ===');
+                      console.log('New date selected:', newDate);
+                      console.log('Is today?', newDate === new Date().toISOString().split('T')[0]);
+                      console.log('Date picker value:', e.target.value);
+                      
+                      // Automatically apply monthly depreciation for new date
+                      try {
+                        const response = await fetch("http://localhost:4000/api/assets/monthly-depreciation", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ targetDate: newDate })
+                        });
+                        
+                        if (response.ok) {
+                          const result = await response.json();
+                          console.log('Monthly depreciation applied:', result);
+                          showNotification(`Monthly depreciation applied for ${newDate} to ${result.updatedCount} assets!`, "success");
+                          await fetchAssets(); // Refresh to get updated values
+                        } else {
+                          const errorText = await response.text();
+                          console.error('Monthly depreciation error:', errorText);
+                          showNotification(`Failed: ${errorText}`, "error");
+                        }
+                      } catch (error) {
+                        console.error('Error applying monthly depreciation:', error);
+                        showNotification("Error applying monthly depreciation. Please try again.", "error");
+                      }
+                    }}
+                    className="bg-transparent text-white text-sm border-none outline-none w-32"
+                  />
+                </div>
               </div>
             </div>
             

@@ -624,6 +624,114 @@ app.post("/api/depreciation-log/generate-all", async (req, res) => {
   res.json({ success: true, message: "Depreciation log generated for all assets" });
 });
 
+// ==================== MONTHLY DEPRECIATION API ====================
+
+// Store original imported values to use as baseline
+let originalAssetValues = new Map();
+
+app.post("/api/assets/monthly-depreciation", async (req, res) => {
+  const db = await dbPromise;
+  const { targetDate } = req.body;
+  
+  console.log('Monthly depreciation request received for targetDate:', targetDate);
+  
+  try {
+    const assets = await db.all("SELECT * FROM assets WHERE status = 'active'");
+    console.log('Found assets for depreciation:', assets.length);
+    
+    // Store original values if not already stored
+    if (originalAssetValues.size === 0) {
+      for (const asset of assets) {
+        // Store CURRENT database values as original (not hardcoded)
+        originalAssetValues.set(asset.id, {
+          accumulatedDepreciation: asset.accumulatedDepreciation,
+          netBookValue: asset.netBookValue
+        });
+      }
+      console.log('=== STORED ORIGINAL VALUES ===');
+      console.log('Stored original values for', originalAssetValues.size, 'assets');
+      for (const [id, values] of originalAssetValues) {
+        console.log(`Asset ID ${id}: accumulated=${values.accumulatedDepreciation}, netBook=${values.netBookValue}`);
+      }
+    }
+    
+    let updatedCount = 0;
+    const currentDate = targetDate ? new Date(targetDate) : new Date();
+    console.log('Current date for calculation:', currentDate.toISOString());
+    
+    for (const asset of assets) {
+      const acquisitionDate = new Date(asset.dateAcquired);
+      
+      // Calculate total months elapsed up to target date
+      const monthsElapsed = Math.max(0, 
+        (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
+        (currentDate.getMonth() - acquisitionDate.getMonth())
+      );
+      
+      // Calculate monthly depreciation (0 for assets with no useful life)
+      const monthlyDepreciation = (asset.usefulLife && asset.usefulLife > 0) ? asset.annualDepreciation / 12 : 0;
+      
+      // Get original values for baseline
+      const originalValues = originalAssetValues.get(asset.id) || {
+        accumulatedDepreciation: asset.accumulatedDepreciation,
+        netBookValue: asset.netBookValue
+      };
+      
+      // Calculate what accumulated depreciation should be for the target date (from original baseline)
+      const expectedAccumulatedDepreciation = Math.min(
+        monthsElapsed * monthlyDepreciation,
+        asset.totalCost - asset.residualValue // Don't exceed depreciable amount
+      );
+      
+      console.log(`=== Asset ${asset.propertyNumber} ===`);
+      console.log('PPE Class:', asset.ppeClass);
+      console.log('Useful Life:', asset.usefulLife);
+      console.log('Annual Depreciation:', asset.annualDepreciation);
+      console.log('Acquisition date:', acquisitionDate.toISOString());
+      console.log('Target date:', currentDate.toISOString());
+      console.log('Months elapsed:', monthsElapsed);
+      console.log('Monthly depreciation:', monthlyDepreciation);
+      console.log('Original accumulated:', originalValues.accumulatedDepreciation);
+      console.log('Current accumulated:', asset.accumulatedDepreciation);
+      console.log('Expected accumulated:', expectedAccumulatedDepreciation);
+      console.log('Difference:', expectedAccumulatedDepreciation - asset.accumulatedDepreciation);
+      
+      // Always update to the expected value for the target date
+      const needsUpdate = Math.abs(expectedAccumulatedDepreciation - asset.accumulatedDepreciation) > 0.01;
+      
+      if (needsUpdate) {
+        const newAccumulatedDepreciation = expectedAccumulatedDepreciation;
+        const newNetBookValue = Math.max(asset.residualValue, asset.totalCost - newAccumulatedDepreciation);
+        
+        // Update asset with new accumulated depreciation
+        await db.run(
+          "UPDATE assets SET accumulatedDepreciation = ?, netBookValue = ?, updatedAt = ? WHERE id = ?",
+          [newAccumulatedDepreciation, newNetBookValue, new Date().toISOString(), asset.id]
+        );
+        
+        console.log(`UPDATED asset ${asset.propertyNumber}: accumulated=${newAccumulatedDepreciation}, netBook=${newNetBookValue}`);
+        updatedCount++;
+      } else {
+        console.log(`NO UPDATE NEEDED for asset ${asset.propertyNumber} (values are equal)`);
+      }
+    }
+    
+    console.log(`=== Monthly depreciation completed. Updated ${updatedCount} assets. ===`);
+    
+    res.json({ 
+      success: true, 
+      message: `Monthly depreciation applied to ${updatedCount} assets${targetDate ? ` for ${targetDate}` : ''}`,
+      updatedCount 
+    });
+  } catch (error) {
+    console.error('Error applying monthly depreciation:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to apply monthly depreciation" 
+    });
+  }
+});
+
 // ==================== REPAIR HISTORY API ====================
 
 app.get("/api/repairs", async (req, res) => {
@@ -763,6 +871,60 @@ app.post("/api/assets/fix-construction-useful-life", async (req, res) => {
       success: false, 
       message: "Failed to fix assets" 
     });
+  }
+});
+
+// ==================== TEST API ====================
+
+app.get("/api/test-monthly-depreciation", async (req, res) => {
+  const db = await dbPromise;
+  
+  try {
+    const assets = await db.all("SELECT id, propertyNumber, ppeClass, usefulLife, annualDepreciation, accumulatedDepreciation, netBookValue FROM assets WHERE status = 'active' LIMIT 3");
+    
+    console.log('=== MONTHLY DEPRECIATION TEST ===');
+    console.log('Current assets in database:');
+    
+    for (const asset of assets) {
+      const acquisitionDate = new Date(asset.dateAcquired);
+      const currentDate = new Date();
+      const monthsElapsed = Math.max(0, 
+        (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
+        (currentDate.getMonth() - acquisitionDate.getMonth())
+      );
+      const monthlyDepreciation = asset.annualDepreciation / 12;
+      const expectedAccumulatedDepreciation = Math.min(
+        monthsElapsed * monthlyDepreciation,
+        asset.totalCost - asset.residualValue
+      );
+      
+      console.log(`Asset ${asset.propertyNumber}:`);
+      console.log('  Acquisition:', acquisitionDate.toISOString());
+      console.log('  Current Date:', currentDate.toISOString());
+      console.log('  Months Elapsed:', monthsElapsed);
+      console.log('  Monthly Depreciation:', monthlyDepreciation);
+      console.log('  Current Accumulated:', asset.accumulatedDepreciation);
+      console.log('  Expected Accumulated:', expectedAccumulatedDepreciation);
+      console.log('  Should Update:', Math.abs(expectedAccumulatedDepreciation - asset.accumulatedDepreciation) > 0.01);
+    }
+    
+    res.json({ 
+      success: true, 
+      message: "Test completed - check server console for asset values",
+      assets: assets.map(a => ({
+        id: a.id,
+        propertyNumber: a.propertyNumber,
+        currentAccumulated: a.accumulatedDepreciation,
+        expectedAccumulated: Math.min(
+          Math.max(0, (new Date().getFullYear() - new Date(a.dateAcquired).getFullYear()) * 12 + 
+          (new Date().getMonth() - new Date(a.dateAcquired).getMonth())) * (a.annualDepreciation / 12),
+          a.totalCost - a.residualValue
+        )
+      }))
+    });
+  } catch (error) {
+    console.error('Test error:', error);
+    res.status(500).json({ success: false, message: "Test failed" });
   }
 });
 
