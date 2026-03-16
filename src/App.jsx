@@ -730,7 +730,7 @@ export default function App() {
         const totalCost = (parseFloat(asset.unitCost) || 0) * (parseInt(asset.quantity) || 1);
         const residualValue = totalCost * 0.05;
         const depreciableAmount = totalCost - residualValue;
-        const annualDepreciation = (asset.usefulLife > 0) ? depreciableAmount / asset.usefulLife : 0;
+        const annualDepreciation = asset.annualDepreciation || 0;
         const accumulatedDepreciation = asset.accumulatedDepreciation || 0;
         const netBookValue = asset.netBookValue || (totalCost - accumulatedDepreciation);
         
