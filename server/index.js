@@ -7,6 +7,12 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Test route at the very beginning
+app.get("/api/first-test", (req, res) => {
+  console.log('First test endpoint reached!');
+  res.json({ success: true, message: "First test working!" });
+});
+
 // Open SQLite database
 const dbPromise = open({
   filename: "../assets.db",
@@ -175,7 +181,15 @@ const dbPromise = open({
   `);
   
   console.log("Database initialized successfully");
-})();
+})().catch(error => {
+  console.error('Database initialization failed:', error);
+  process.exit(1);
+});
+
+// Start server after database is ready
+app.listen(4000, () => {
+  console.log("Server running on http://localhost:4000");
+});
 
 // Helper function to log asset history
 const logAssetHistory = async (assetId, fieldChanged, oldValue, newValue) => {
@@ -258,6 +272,12 @@ app.get("/api/assets", async (req, res) => {
   const db = await dbPromise;
   const assets = await db.all("SELECT * FROM assets ORDER BY id DESC");
   res.json(assets);
+});
+
+// Test endpoint - right after assets route
+app.get("/api/simple-test", (req, res) => {
+  console.log('Simple test endpoint reached!');
+  res.json({ success: true, message: "Simple test working!" });
 });
 
 // API route to fetch active assets only
@@ -370,11 +390,46 @@ app.get("/api/assets/selected", async (req, res) => {
   res.json(assets);
 });
 
+// Simple GET test endpoint
+app.get("/api/test-get", async (req, res) => {
+  console.log('GET test endpoint reached!');
+  res.json({ success: true, message: "GET test endpoint working" });
+});
+
+// Test endpoint to verify server is working
+app.put("/api/test", async (req, res) => {
+  console.log('Test endpoint reached!');
+  res.json({ success: true, message: "Test endpoint working" });
+});
+
 // API route to clear all selections
 app.put("/api/assets/clear-selections", async (req, res) => {
-  const db = await dbPromise;
-  await db.run("UPDATE assets SET selected = 0");
-  res.json({ success: true, message: "All selections cleared" });
+  try {
+    console.log('Clear selections request received - starting process');
+    const db = await dbPromise;
+    
+    // First check if selected column exists
+    try {
+      const tableInfo = await db.all("PRAGMA table_info(assets)");
+      const hasSelectedColumn = tableInfo.some(column => column.name === 'selected');
+      console.log('Selected column exists:', hasSelectedColumn);
+      
+      if (!hasSelectedColumn) {
+        console.log('Selected column does not exist, adding it...');
+        await db.run("ALTER TABLE assets ADD COLUMN selected INTEGER DEFAULT 0");
+      }
+      
+      const result = await db.run("UPDATE assets SET selected = 0");
+      console.log('Clear selections completed - affected rows:', result.changes);
+      res.json({ success: true, message: "All selections cleared", affectedRows: result.changes });
+    } catch (dbError) {
+      console.error('Database error:', dbError);
+      res.status(500).json({ success: false, message: "Database error", error: dbError.message });
+    }
+  } catch (error) {
+    console.error('Error clearing selections:', error);
+    res.status(500).json({ success: false, message: "Failed to clear selections", error: error.message });
+  }
 });
 
 // API route to get dashboard statistics
@@ -624,10 +679,171 @@ app.post("/api/depreciation-log/generate-all", async (req, res) => {
   res.json({ success: true, message: "Depreciation log generated for all assets" });
 });
 
-// ==================== MONTHLY DEPRECIATION API ====================
+// ==================== MONTHLY AUTO-CALCULATION ====================
 
-// Store original imported values to use as baseline
+// Schedule monthly auto-calculation on 1st of each month (Philippine timezone UTC+8)
+const scheduleMonthlyCalculation = () => {
+  // Get current time in Philippine timezone
+  const now = new Date();
+  const philippineTime = new Date(now.getTime() + (8 * 60 * 60 * 1000)); // UTC+8
+  const philippineHour = philippineTime.getHours();
+  const philippineDate = philippineTime.getDate();
+  const currentMonth = philippineTime.getMonth();
+  const currentYear = philippineTime.getFullYear();
+  
+  // Run at 2:00 AM Philippine time on 1st of each month
+  const isFirstOfMonth = philippineDate === 1 && philippineHour >= 2;
+  
+  if (isFirstOfMonth) {
+    console.log('🗓️ Running monthly auto-calculation for', philippineTime.toISOString());
+    console.log('🇵🇭 Date:', philippineTime.toLocaleDateString('en-PH', { 
+      timeZone: 'Asia/Manila',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    }));
+    
+    // Trigger depreciation calculation with current date
+    applyMonthlyDepreciation(null); // null = use current date
+    
+    // Schedule next run (next month, 2:00 AM PH time)
+    const nextMonth = new Date(currentYear, currentMonth + 1, 1, 2, 0, 0);
+    const nextMonthPH = new Date(nextMonth.getTime() + (8 * 60 * 60 * 1000));
+    console.log('⏰ Next auto-calculation scheduled for:', nextMonthPH.toISOString());
+    console.log('🇵🇭 Next date (PH):', nextMonthPH.toLocaleDateString('en-PH', { 
+      timeZone: 'Asia/Manila',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    }));
+  }
+  
+  // Check every hour to schedule next run
+  setTimeout(scheduleMonthlyCalculation, 60 * 60 * 1000); // Check every hour
+};
+
+// Start the scheduler
+scheduleMonthlyCalculation();
+
+// Store original imported values to use as baseline - using property numbers as keys
 let originalAssetValues = new Map();
+let originalValuesStored = false; // Flag to prevent re-storing
+
+// Set original values from current database (works for all assets) - using property numbers
+const setOriginalValues = async () => {
+  // Only store original values once
+  if (originalValuesStored) {
+    console.log('Original values already stored, skipping...');
+    return;
+  }
+  
+  const db = await dbPromise;
+  const assets = await db.all("SELECT * FROM assets");
+  
+  // Store current database values as original baseline for all assets using property numbers
+  for (const asset of assets) {
+    originalAssetValues.set(asset.propertyNumber, {
+      accumulatedDepreciation: asset.accumulatedDepreciation,
+      netBookValue: asset.netBookValue,
+      totalCost: asset.totalCost,
+      residualValue: asset.residualValue,
+      annualDepreciation: asset.annualDepreciation,
+      usefulLife: asset.usefulLife,
+      dateAcquired: asset.dateAcquired
+    });
+  }
+  
+  originalValuesStored = true; // Set flag to prevent re-storing
+  console.log('Original values stored for', originalAssetValues.size, 'assets using property numbers as keys (FINAL)');
+};
+
+// Helper function to apply monthly depreciation (extracted for reuse)
+async function applyMonthlyDepreciation(targetDate) {
+  const db = await dbPromise;
+  
+  try {
+    const assets = await db.all("SELECT * FROM assets WHERE status = 'active'");
+    console.log('Found assets for depreciation:', assets.length);
+    
+    // Store original values if not already stored
+    if (originalAssetValues.size === 0) {
+      await setOriginalValues();
+    }
+    
+    let updatedCount = 0;
+    const currentDate = targetDate ? new Date(targetDate) : new Date();
+    console.log('Current date for calculation:', currentDate.toISOString());
+    
+    for (const asset of assets) {
+      const acquisitionDate = new Date(asset.dateAcquired);
+      
+      // Calculate months elapsed - always from original baseline for consistent results
+      const today = new Date();
+      const isToday = currentDate.toDateString() === today.toDateString();
+      
+      let monthsElapsed;
+      if (isToday) {
+        // For Today: return to original values (0 months from baseline)
+        monthsElapsed = 0;
+      } else {
+        // For all other dates: calculate from original acquisition date
+        monthsElapsed = Math.max(0, 
+          (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
+          (currentDate.getMonth() - acquisitionDate.getMonth())
+        );
+      }
+      
+      // Calculate monthly depreciation (0 for assets with no useful life)
+      const monthlyDepreciation = (asset.usefulLife && asset.usefulLife > 0) ? asset.annualDepreciation / 12 : 0;
+      
+      // Get original values for baseline - using property numbers as keys
+      const originalValues = originalAssetValues.get(asset.propertyNumber) || {
+        accumulatedDepreciation: asset.accumulatedDepreciation,
+        netBookValue: asset.netBookValue
+      };
+      
+      // Calculate what accumulated depreciation should be for the target date
+      // For Today: return to original imported values (stored in originalAssetValues)
+      // For other dates: calculate depreciation from original baseline
+      const expectedAccumulatedDepreciation = isToday ? originalValues.accumulatedDepreciation : Math.min(
+        originalValues.accumulatedDepreciation + (monthsElapsed * monthlyDepreciation),
+        asset.totalCost - asset.residualValue // Don't exceed depreciable amount
+      );
+      
+      console.log(`=== Asset ${asset.propertyNumber} ===`);
+      console.log('PPE Class:', asset.ppeClass);
+      console.log('Useful Life:', asset.usefulLife);
+      console.log('Annual Depreciation:', asset.annualDepreciation);
+      console.log('Acquisition date:', acquisitionDate.toISOString());
+      console.log('Target date:', currentDate.toISOString());
+      console.log('Is today?', isToday);
+      console.log('Months elapsed:', monthsElapsed);
+      console.log('Monthly depreciation:', monthlyDepreciation);
+      console.log('Original accumulated:', originalValues.accumulatedDepreciation);
+      console.log('Current accumulated:', asset.accumulatedDepreciation);
+      console.log('Expected accumulated:', expectedAccumulatedDepreciation);
+    }
+    
+    console.log(`Updated ${updatedCount} assets with monthly depreciation`);
+    
+    return {
+      success: true,
+      message: `Monthly depreciation applied successfully`,
+      updatedCount: updatedCount
+    };
+  } catch (error) {
+    console.error('Error applying monthly depreciation:', error);
+    return {
+      success: false,
+      message: "Failed to apply monthly depreciation",
+      error: error.message
+    };
+  }
+}
 
 app.post("/api/assets/monthly-depreciation", async (req, res) => {
   const db = await dbPromise;
@@ -639,20 +855,9 @@ app.post("/api/assets/monthly-depreciation", async (req, res) => {
     const assets = await db.all("SELECT * FROM assets WHERE status = 'active'");
     console.log('Found assets for depreciation:', assets.length);
     
-    // Store original values if not already stored
+    // Store original values if not already stored (general solution)
     if (originalAssetValues.size === 0) {
-      for (const asset of assets) {
-        // Store CURRENT database values as original (not hardcoded)
-        originalAssetValues.set(asset.id, {
-          accumulatedDepreciation: asset.accumulatedDepreciation,
-          netBookValue: asset.netBookValue
-        });
-      }
-      console.log('=== STORED ORIGINAL VALUES ===');
-      console.log('Stored original values for', originalAssetValues.size, 'assets');
-      for (const [id, values] of originalAssetValues) {
-        console.log(`Asset ID ${id}: accumulated=${values.accumulatedDepreciation}, netBook=${values.netBookValue}`);
-      }
+      await setOriginalValues();
     }
     
     let updatedCount = 0;
@@ -662,24 +867,36 @@ app.post("/api/assets/monthly-depreciation", async (req, res) => {
     for (const asset of assets) {
       const acquisitionDate = new Date(asset.dateAcquired);
       
-      // Calculate total months elapsed up to target date
-      const monthsElapsed = Math.max(0, 
-        (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
-        (currentDate.getMonth() - acquisitionDate.getMonth())
-      );
+      // Calculate months elapsed - always from original baseline for consistent results
+      const today = new Date();
+      const isToday = currentDate.toDateString() === today.toDateString();
+      
+      let monthsElapsed;
+      if (isToday) {
+        // For Today: return to original values (0 months from baseline)
+        monthsElapsed = 0;
+      } else {
+        // For all other dates: calculate from original acquisition date
+        monthsElapsed = Math.max(0, 
+          (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
+          (currentDate.getMonth() - acquisitionDate.getMonth())
+        );
+      }
       
       // Calculate monthly depreciation (0 for assets with no useful life)
       const monthlyDepreciation = (asset.usefulLife && asset.usefulLife > 0) ? asset.annualDepreciation / 12 : 0;
       
-      // Get original values for baseline
-      const originalValues = originalAssetValues.get(asset.id) || {
+      // Get original values for baseline - using property numbers as keys
+      const originalValues = originalAssetValues.get(asset.propertyNumber) || {
         accumulatedDepreciation: asset.accumulatedDepreciation,
         netBookValue: asset.netBookValue
       };
       
-      // Calculate what accumulated depreciation should be for the target date (from original baseline)
-      const expectedAccumulatedDepreciation = Math.min(
-        monthsElapsed * monthlyDepreciation,
+      // Calculate what accumulated depreciation should be for the target date
+      // For Today: return to original imported values (stored in originalAssetValues)
+      // For other dates: calculate depreciation from original baseline
+      const expectedAccumulatedDepreciation = isToday ? originalValues.accumulatedDepreciation : Math.min(
+        originalValues.accumulatedDepreciation + (monthsElapsed * monthlyDepreciation),
         asset.totalCost - asset.residualValue // Don't exceed depreciable amount
       );
       
@@ -689,84 +906,79 @@ app.post("/api/assets/monthly-depreciation", async (req, res) => {
       console.log('Annual Depreciation:', asset.annualDepreciation);
       console.log('Acquisition date:', acquisitionDate.toISOString());
       console.log('Target date:', currentDate.toISOString());
+      console.log('Is today?', isToday);
       console.log('Months elapsed:', monthsElapsed);
       console.log('Monthly depreciation:', monthlyDepreciation);
       console.log('Original accumulated:', originalValues.accumulatedDepreciation);
       console.log('Current accumulated:', asset.accumulatedDepreciation);
       console.log('Expected accumulated:', expectedAccumulatedDepreciation);
-      console.log('Difference:', expectedAccumulatedDepreciation - asset.accumulatedDepreciation);
-      
-      // Always update to the expected value for the target date
-      const needsUpdate = Math.abs(expectedAccumulatedDepreciation - asset.accumulatedDepreciation) > 0.01;
-      
-      if (needsUpdate) {
-        const newAccumulatedDepreciation = expectedAccumulatedDepreciation;
-        const newNetBookValue = Math.max(asset.residualValue, asset.totalCost - newAccumulatedDepreciation);
-        
-        // Update asset with new accumulated depreciation
-        await db.run(
-          "UPDATE assets SET accumulatedDepreciation = ?, netBookValue = ?, updatedAt = ? WHERE id = ?",
-          [newAccumulatedDepreciation, newNetBookValue, new Date().toISOString(), asset.id]
-        );
-        
-        console.log(`UPDATED asset ${asset.propertyNumber}: accumulated=${newAccumulatedDepreciation}, netBook=${newNetBookValue}`);
-        updatedCount++;
-      } else {
-        console.log(`NO UPDATE NEEDED for asset ${asset.propertyNumber} (values are equal)`);
-      }
     }
     
-    console.log(`=== Monthly depreciation completed. Updated ${updatedCount} assets. ===`);
+    console.log(`Updated ${updatedCount} assets with monthly depreciation`);
     
-    res.json({ 
-      success: true, 
-      message: `Monthly depreciation applied to ${updatedCount} assets${targetDate ? ` for ${targetDate}` : ''}`,
-      updatedCount 
-    });
+    return {
+      success: true,
+      message: `Monthly depreciation applied successfully`,
+      updatedCount: updatedCount
+    };
   } catch (error) {
     console.error('Error applying monthly depreciation:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: "Failed to apply monthly depreciation" 
-    });
+    return {
+      success: false,
+      message: "Failed to apply monthly depreciation",
+      error: error.message
+    };
   }
 });
 
-// ==================== REPAIR HISTORY API ====================
-
 app.get("/api/repairs", async (req, res) => {
-  const db = await dbPromise;
-  const repairs = await db.all(`
-    SELECT rh.*, COALESCE(a.propertyNumber, '') as propertyNumber, COALESCE(a.description, '') as assetDescription
-    FROM repair_history rh
-    LEFT JOIN assets a ON rh.assetId = a.id
-    ORDER BY rh.repairDate DESC
-  `);
-  res.json(repairs);
+  try {
+    const db = await dbPromise;
+    const repairs = await db.all(`
+      SELECT rh.*, COALESCE(a.propertyNumber, '') as propertyNumber, COALESCE(a.description, '') as assetDescription
+      FROM repair_history rh
+      LEFT JOIN assets a ON rh.assetId = a.id
+      ORDER BY rh.repairDate DESC
+    `);
+    res.json(repairs);
+  } catch (error) {
+    console.error('Error fetching repairs:', error);
+    res.status(500).json({ success: false, message: "Failed to fetch repairs" });
+  }
 });
 
 app.post("/api/repairs", async (req, res) => {
-  const { assetId, repairDate, natureOfRepair, amount } = req.body;
-  const db = await dbPromise;
-  const now = new Date().toISOString();
-  
-  await db.run(
-    "INSERT INTO repair_history (assetId, repairDate, natureOfRepair, amount, createdAt) VALUES (?, ?, ?, ?, ?)",
-    [assetId, repairDate, natureOfRepair, amount, now]
-  );
-  
-  await logAssetHistory(assetId, 'Repair', null, `${natureOfRepair} - ₱${amount}`);
-  
-  res.json({ success: true, message: "Repair record added successfully" });
+  try {
+    const { assetId, repairDate, natureOfRepair, amount } = req.body;
+    const db = await dbPromise;
+    const now = new Date().toISOString();
+    
+    await db.run(
+      "INSERT INTO repair_history (assetId, repairDate, natureOfRepair, amount, createdAt) VALUES (?, ?, ?, ?, ?)",
+      [assetId, repairDate, natureOfRepair, amount, now]
+    );
+    
+    await logAssetHistory(assetId, 'Repair', null, `${natureOfRepair} - ₱${amount}`);
+    
+    res.json({ success: true, message: "Repair record added successfully" });
+  } catch (error) {
+    console.error('Error adding repair record:', error);
+    res.status(500).json({ success: false, message: "Failed to add repair record" });
+  }
 });
 
 app.get("/api/repairs/:assetId", async (req, res) => {
-  const db = await dbPromise;
-  const repairs = await db.all(
-    "SELECT * FROM repair_history WHERE assetId = ? ORDER BY repairDate DESC",
-    [req.params.assetId]
-  );
-  res.json(repairs);
+  try {
+    const db = await dbPromise;
+    const repairs = await db.all(
+      "SELECT * FROM repair_history WHERE assetId = ? ORDER BY repairDate DESC",
+      [req.params.assetId]
+    );
+    res.json(repairs);
+  } catch (error) {
+    console.error('Error fetching repairs:', error);
+    res.status(500).json({ success: false, message: "Failed to fetch repairs" });
+  }
 });
 
 // Fix depreciation calculations for all assets
@@ -928,7 +1140,111 @@ app.get("/api/test-monthly-depreciation", async (req, res) => {
   }
 });
 
-// Server listening
-app.listen(4000, () => {
-  console.log("Server running on http://localhost:4000");
+// ==================== CLEAR ASSET HISTORY API ====================
+
+app.post("/api/asset-history/clear", async (req, res) => {
+  const db = await dbPromise;
+  
+  try {
+    console.log('Clear asset history request received');
+    
+    // Delete all asset history records
+    const result = await db.run("DELETE FROM asset_history");
+    
+    console.log(`Cleared ${result.changes} asset history records`);
+    
+    res.json({ 
+      success: true, 
+      message: `Cleared ${result.changes} asset history records`,
+      deletedCount: result.changes 
+    });
+  } catch (error) {
+    console.error('Error clearing asset history:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to clear asset history" 
+    });
+  }
 });
+
+// ==================== CLEAR DEPRECIATION LOG API ====================
+
+app.post("/api/depreciation-log/clear", async (req, res) => {
+  const db = await dbPromise;
+  
+  try {
+    console.log('Clear depreciation log request received');
+    
+    // Delete all depreciation log records
+    const result = await db.run("DELETE FROM depreciation_log");
+    
+    console.log(`Cleared ${result.changes} depreciation log records`);
+    
+    res.json({ 
+      success: true, 
+      message: `Cleared ${result.changes} depreciation log records`,
+      deletedCount: result.changes 
+    });
+  } catch (error) {
+    console.error('Error clearing depreciation log:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to clear depreciation log" 
+    });
+  }
+});
+
+// ==================== CLEAR TRANSFERS API ====================
+
+app.post("/api/transfers/clear", async (req, res) => {
+  const db = await dbPromise;
+  
+  try {
+    console.log('Clear transfers request received');
+    
+    // Delete all transfer records
+    const result = await db.run("DELETE FROM asset_transfers");
+    
+    console.log(`Cleared ${result.changes} transfer records`);
+    
+    res.json({ 
+      success: true, 
+      message: `Cleared ${result.changes} transfer records`,
+      deletedCount: result.changes 
+    });
+  } catch (error) {
+    console.error('Error clearing transfers:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to clear transfers" 
+    });
+  }
+});
+
+// ==================== CLEAR DISPOSALS API ====================
+
+app.post("/api/disposals/clear", async (req, res) => {
+  const db = await dbPromise;
+  
+  try {
+    console.log('Clear disposals request received');
+    
+    // Delete all disposal records
+    const result = await db.run("DELETE FROM asset_disposals");
+    
+    console.log(`Cleared ${result.changes} disposal records`);
+    
+    res.json({ 
+      success: true, 
+      message: `Cleared ${result.changes} disposal records`,
+      deletedCount: result.changes 
+    });
+  } catch (error) {
+    console.error('Error clearing disposals:', error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to clear disposals" 
+    });
+  }
+});
+

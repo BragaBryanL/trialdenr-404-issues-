@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { CheckCircleIcon, XCircleIcon, ExclamationTriangleIcon, InformationCircleIcon, BellIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { initNotificationSystem } from '../utils/notificationHelpers';
 
 // Notification types and their styles
@@ -6,31 +7,31 @@ const notificationStyles = {
   success: {
     bg: 'bg-green-50 dark:bg-green-900/30',
     border: 'border-green-500',
-    icon: '✅',
+    icon: <CheckCircleIcon className="w-6 h-6 text-green-500" />,
     title: 'Success',
   },
   error: {
     bg: 'bg-red-50 dark:bg-red-900/30',
     border: 'border-red-500',
-    icon: '❌',
+    icon: <XCircleIcon className="w-6 h-6 text-red-500" />,
     title: 'Error',
   },
   warning: {
     bg: 'bg-yellow-50 dark:bg-yellow-900/30',
     border: 'border-yellow-500',
-    icon: '⚠️',
+    icon: <ExclamationTriangleIcon className="w-6 h-6 text-yellow-500" />,
     title: 'Warning',
   },
   info: {
     bg: 'bg-blue-50 dark:bg-blue-900/30',
     border: 'border-blue-500',
-    icon: 'ℹ️',
+    icon: <InformationCircleIcon className="w-6 h-6 text-blue-500" />,
     title: 'Info',
   },
   confirm: {
     bg: 'bg-orange-50 dark:bg-orange-900/30',
     border: 'border-orange-500',
-    icon: '❓',
+    icon: <BellIcon className="w-6 h-6 text-orange-500" />,
     title: 'Confirm',
   },
 };
@@ -55,7 +56,9 @@ export function NotificationContainer({ notifications, setNotifications, confirm
               style={{ animation: 'slideInRight 0.3s ease-out' }}
             >
               <div className="flex items-start gap-3">
-                <span className="text-xl">{style.icon}</span>
+                <div className="flex-shrink-0 mt-0.5">
+                  {style.icon}
+                </div>
                 <div className="flex-1">
                   <p className="font-semibold text-gray-800 dark:text-gray-100 text-sm">
                     {style.title}
@@ -68,7 +71,7 @@ export function NotificationContainer({ notifications, setNotifications, confirm
                   onClick={() => setNotifications(prev => prev.filter(n => n.id !== notification.id))}
                   className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition-colors"
                 >
-                  ✕
+                  <XMarkIcon className="w-5 h-5" />
                 </button>
               </div>
             </div>
@@ -82,7 +85,7 @@ export function NotificationContainer({ notifications, setNotifications, confirm
           <div className="bg-white dark:bg-zinc-800 rounded-2xl shadow-2xl p-6 w-full max-w-md mx-4 animate-scale-in">
             <div className="flex items-center gap-4 mb-4">
               <div className="w-12 h-12 bg-orange-100 dark:bg-orange-900/30 rounded-full flex items-center justify-center">
-                <span className="text-2xl">⚠️</span>
+                <ExclamationTriangleIcon className="w-6 h-6 text-orange-500" />
               </div>
               <div>
                 <h3 className="text-lg font-bold text-gray-800 dark:text-white">
