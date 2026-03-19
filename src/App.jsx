@@ -311,13 +311,30 @@ export default function App() {
       setSelectedAssets([]);
 
       try {
+        const response = await fetch("http://localhost:4000/api/assets/clear-selections", { method: "PUT" });
+        const result = await response.json();
+        console.log("Clear selections response:", result);
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+      } catch (error) {
+        console.error("Error clearing selections:", error);
+      }
 
-        await fetch("http://localhost:4000/api/test", { method: "PUT" });
-
-      } catch {
-
-        console.error("Error clearing selections");
-
+      // Test monthly depreciation calculation
+      try {
+        const response = await fetch("http://localhost:4000/api/test-monthly-depreciation", { 
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ targetDate: "2025-12-31" }) // Test with future date
+        });
+        const result = await response.json();
+        console.log("Monthly depreciation test result:", result);
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+      } catch (error) {
+        console.error("Error testing monthly depreciation:", error);
       }
 
     } else {

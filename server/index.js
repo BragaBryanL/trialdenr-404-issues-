@@ -19,6 +19,91 @@ const dbPromise = open({
   driver: sqlite3.Database,
 });
 
+// Store original imported values to use as baseline - using property numbers as keys
+let originalAssetValues = new Map();
+let originalValuesStored = false; // Flag to prevent re-storing
+
+// Set original values from current database (works for all assets) - using property numbers
+const setOriginalValues = async () => {
+  // Only store original values once
+  if (originalValuesStored) {
+    console.log('Original values already stored, skipping...');
+    return;
+  }
+  
+  const db = await dbPromise;
+  const assets = await db.all("SELECT * FROM assets");
+  
+  // Store current database values as original baseline for all assets using property numbers
+  for (const asset of assets) {
+    originalAssetValues.set(asset.propertyNumber, {
+      originalAnnualDepreciation: asset.annualDepreciation || 0,
+      originalAccumulatedDepreciation: asset.accumulatedDepreciation || 0,
+      originalNetBookValue: asset.netBookValue || 0
+    });
+  }
+  
+  originalValuesStored = true; // Set flag to prevent re-storing
+  console.log('Original values stored for', originalAssetValues.size, 'assets using property numbers as keys (FINAL)');
+};
+
+// Helper function to apply monthly depreciation (extracted for reuse)
+async function applyMonthlyDepreciation(targetDate) {
+  const db = await dbPromise;
+  
+  try {
+    const assets = await db.all("SELECT * FROM assets WHERE status = 'active'");
+    console.log('Found assets for depreciation:', assets.length);
+    
+    // Store original values if not already stored
+    if (originalAssetValues.size === 0) {
+      await setOriginalValues();
+    }
+    
+    let updatedCount = 0;
+    const currentDate = targetDate ? new Date(targetDate) : new Date();
+    console.log('Current date for calculation:', currentDate.toISOString());
+    
+    for (const asset of assets) {
+      const acquisitionDate = new Date(asset.dateAcquired);
+      const usefulLife = asset.usefulLife || 5;
+      const totalCost = asset.totalCost || 0;
+      const residualValue = asset.residualValue || 0;
+      
+      // Calculate months elapsed since acquisition
+      const monthsElapsed = Math.max(0, 
+        (currentDate.getFullYear() - acquisitionDate.getFullYear()) * 12 + 
+        (currentDate.getMonth() - acquisitionDate.getMonth())
+      );
+      
+      // Calculate monthly depreciation
+      const annualDepreciation = (totalCost - residualValue) / usefulLife;
+      const monthlyDepreciation = annualDepreciation / 12;
+      
+      // Calculate accumulated depreciation (capped at depreciable amount)
+      const depreciableAmount = totalCost - residualValue;
+      const accumulatedDepreciation = Math.min(monthsElapsed * monthlyDepreciation, depreciableAmount);
+      
+      // Calculate net book value
+      const netBookValue = Math.max(residualValue, totalCost - accumulatedDepreciation);
+      
+      // Update asset in database
+      await db.run(
+        "UPDATE assets SET accumulatedDepreciation = ?, netBookValue = ?, annualDepreciation = ? WHERE id = ?",
+        [accumulatedDepreciation, netBookValue, annualDepreciation, asset.id]
+      );
+      
+      updatedCount++;
+    }
+    
+    console.log(`Monthly depreciation applied to ${updatedCount} assets`);
+    return { success: true, updatedCount };
+  } catch (error) {
+    console.error('Error applying monthly depreciation:', error);
+    return { success: false, error: error.message };
+  }
+}
+
 // Create tables if not exists
 (async () => {
   const db = await dbPromise;
@@ -186,11 +271,6 @@ const dbPromise = open({
   process.exit(1);
 });
 
-// Start server after database is ready
-app.listen(4000, () => {
-  console.log("Server running on http://localhost:4000");
-});
-
 // Helper function to log asset history
 const logAssetHistory = async (assetId, fieldChanged, oldValue, newValue) => {
   const db = await dbPromise;
@@ -294,78 +374,6 @@ app.get("/api/assets/:id", async (req, res) => {
   res.json(asset);
 });
 
-// API route to update asset
-app.put("/api/assets/:id", async (req, res) => {
-  if (!req.body) {
-    return res.status(400).json({ success: false, message: "No data provided" });
-  }
-
-  const {
-    entityName,
-    fundCluster,
-    propertyNumber,
-    propertyType,
-    office,
-    ppeClass,
-    description,
-    accountCode,
-    usefulLife,
-    rateOfDepreciation,
-    dateAcquired,
-    reference,
-    receipt,
-    quantity,
-    unitCost,
-    totalCost,
-    residualValue,
-    depreciableAmount,
-    annualDepreciation,
-    accumulatedDepreciation,
-    accumulatedImpairmentLosses,
-    issuesTransfersAdjustments,
-    adjustedCost,
-    netBookValue,
-    remarks
-  } = req.body;
-
-  // FIXED: Allow update with minimal fields
-  if (!propertyNumber || !description) {
-    return res.status(400).json({ success: false, message: "Missing required fields" });
-  }
-
-  const db = await dbPromise;
-  const now = new Date().toISOString();
-  
-  const oldAsset = await db.get("SELECT * FROM assets WHERE id = ?", [req.params.id]);
-  
-  await db.run(
-    `UPDATE assets SET
-      entityName = ?, fundCluster = ?, propertyNumber = ?, propertyType = ?, office = ?, ppeClass = ?,
-      description = ?, accountCode = ?, usefulLife = ?, rateOfDepreciation = ?,
-      dateAcquired = ?, reference = ?, receipt = ?, quantity = ?, unitCost = ?,
-      totalCost = ?, residualValue = ?, depreciableAmount = ?, annualDepreciation = ?,
-      accumulatedDepreciation = ?, accumulatedImpairmentLosses = ?, issuesTransfersAdjustments = ?,
-      adjustedCost = ?, netBookValue = ?, remarks = ?, updatedAt = ?
-    WHERE id = ?`,
-    [
-      entityName, fundCluster, propertyNumber, propertyType, office, ppeClass, description,
-      accountCode, usefulLife, rateOfDepreciation, dateAcquired, reference, receipt,
-      quantity, unitCost, totalCost, residualValue, depreciableAmount, annualDepreciation,
-      accumulatedDepreciation, accumulatedImpairmentLosses, issuesTransfersAdjustments,
-      adjustedCost, netBookValue, remarks, now, req.params.id
-    ]
-  );
-  
-  const fields = ['entityName', 'fundCluster', 'propertyNumber', 'propertyType', 'office', 'ppeClass', 'description', 'accountCode', 'usefulLife', 'dateAcquired', 'quantity', 'unitCost', 'totalCost', 'remarks'];
-  for (const field of fields) {
-    if (oldAsset && oldAsset[field] !== req.body[field]) {
-      await logAssetHistory(req.params.id, field, oldAsset[field], req.body[field]);
-    }
-  }
-  
-  res.json({ success: true, message: "Asset updated successfully" });
-});
-
 // API route to delete asset
 app.delete("/api/assets/:id", async (req, res) => {
   const db = await dbPromise;
@@ -373,6 +381,28 @@ app.delete("/api/assets/:id", async (req, res) => {
   await logAssetHistory(req.params.id, 'Deleted', `Asset: ${asset?.propertyNumber}`, null);
   await db.run("DELETE FROM assets WHERE id = ?", [req.params.id]);
   res.json({ success: true, message: "Asset deleted successfully" });
+});
+
+// API route to clear all selections
+app.put("/api/assets/clear-selections", async (req, res) => {
+  console.log('Clear selections request received - ROUTE HIT!');
+  try {
+    const db = await dbPromise;
+    
+    // Simple update without column check
+    const result = await db.run("UPDATE assets SET selected = 0");
+    console.log('Clear selections completed - affected rows:', result.changes);
+    res.json({ success: true, message: "All selections cleared", affectedRows: result.changes });
+  } catch (error) {
+    console.error('Error clearing selections:', error);
+    res.status(500).json({ success: false, message: "Failed to clear selections", error: error.message });
+  }
+});
+
+// Test route to verify path matching
+app.put("/api/assets/test-path", (req, res) => {
+  console.log('Test path route hit!');
+  res.json({ success: true, message: "Path matching works!" });
 });
 
 // API route to toggle asset selection
@@ -402,34 +432,25 @@ app.put("/api/test", async (req, res) => {
   res.json({ success: true, message: "Test endpoint working" });
 });
 
-// API route to clear all selections
-app.put("/api/assets/clear-selections", async (req, res) => {
+// Test endpoint to manually trigger monthly depreciation
+app.post("/api/test-monthly-depreciation", async (req, res) => {
+  console.log('Manual monthly depreciation test triggered');
   try {
-    console.log('Clear selections request received - starting process');
-    const db = await dbPromise;
-    
-    // First check if selected column exists
-    try {
-      const tableInfo = await db.all("PRAGMA table_info(assets)");
-      const hasSelectedColumn = tableInfo.some(column => column.name === 'selected');
-      console.log('Selected column exists:', hasSelectedColumn);
-      
-      if (!hasSelectedColumn) {
-        console.log('Selected column does not exist, adding it...');
-        await db.run("ALTER TABLE assets ADD COLUMN selected INTEGER DEFAULT 0");
-      }
-      
-      const result = await db.run("UPDATE assets SET selected = 0");
-      console.log('Clear selections completed - affected rows:', result.changes);
-      res.json({ success: true, message: "All selections cleared", affectedRows: result.changes });
-    } catch (dbError) {
-      console.error('Database error:', dbError);
-      res.status(500).json({ success: false, message: "Database error", error: dbError.message });
-    }
+    const { targetDate } = req.body;
+    console.log('Testing with targetDate:', targetDate);
+    const result = await applyMonthlyDepreciation(targetDate);
+    console.log('Manual test result:', result);
+    res.json(result);
   } catch (error) {
-    console.error('Error clearing selections:', error);
-    res.status(500).json({ success: false, message: "Failed to clear selections", error: error.message });
+    console.error('Manual test error:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
+});
+
+// Test PUT route before clear-selections
+app.put("/api/test-put", (req, res) => {
+  console.log('Test PUT endpoint reached!');
+  res.json({ success: true, message: "PUT routing works!" });
 });
 
 // API route to get dashboard statistics
@@ -729,47 +750,94 @@ const scheduleMonthlyCalculation = () => {
 // Start the scheduler
 scheduleMonthlyCalculation();
 
-// Store original imported values to use as baseline - using property numbers as keys
-let originalAssetValues = new Map();
-let originalValuesStored = false; // Flag to prevent re-storing
+// Start server after database is ready
+app.listen(4000, () => {
+  console.log("Server running on http://localhost:4000");
+});
 
-// Set original values from current database (works for all assets) - using property numbers
-const setOriginalValues = async () => {
-  // Only store original values once
-  if (originalValuesStored) {
-    console.log('Original values already stored, skipping...');
-    return;
+// API route to update asset - MOVED TO END TO PREVENT CONFLICTS
+app.put("/api/assets/:id", async (req, res) => {
+  if (!req.body) {
+    return res.status(400).json({ success: false, message: "No data provided" });
+  }
+
+  const {
+    entityName,
+    fundCluster,
+    propertyNumber,
+    propertyType,
+    office,
+    ppeClass,
+    description,
+    accountCode,
+    usefulLife,
+    rateOfDepreciation,
+    dateAcquired,
+    reference,
+    receipt,
+    quantity,
+    unitCost,
+    totalCost,
+    residualValue,
+    depreciableAmount,
+    annualDepreciation,
+    accumulatedDepreciation,
+    accumulatedImpairmentLosses,
+    issuesTransfersAdjustments,
+    adjustedCost,
+    netBookValue,
+    remarks
+  } = req.body;
+
+  // FIXED: Allow update with minimal fields
+  if (!propertyNumber || !description) {
+    return res.status(400).json({ success: false, message: "Missing required fields" });
+  }
+
+  const db = await dbPromise;
+  const now = new Date().toISOString();
+  
+  const oldAsset = await db.get("SELECT * FROM assets WHERE id = ?", [req.params.id]);
+  
+  await db.run(
+    `UPDATE assets SET
+      entityName = ?, fundCluster = ?, propertyNumber = ?, propertyType = ?, office = ?, ppeClass = ?,
+      description = ?, accountCode = ?, usefulLife = ?, rateOfDepreciation = ?,
+      dateAcquired = ?, reference = ?, receipt = ?, quantity = ?, unitCost = ?,
+      totalCost = ?, residualValue = ?, depreciableAmount = ?, annualDepreciation = ?,
+      accumulatedDepreciation = ?, accumulatedImpairmentLosses = ?, issuesTransfersAdjustments = ?,
+      adjustedCost = ?, netBookValue = ?, remarks = ?, updatedAt = ?
+    WHERE id = ?`,
+    [
+      entityName, fundCluster, propertyNumber, propertyType, office, ppeClass, description,
+      accountCode, usefulLife, rateOfDepreciation, dateAcquired, reference, receipt,
+      quantity, unitCost, totalCost, residualValue, depreciableAmount, annualDepreciation,
+      accumulatedDepreciation, accumulatedImpairmentLosses, issuesTransfersAdjustments,
+      adjustedCost, netBookValue, remarks, now, req.params.id
+    ]
+  );
+  
+  const fields = ['entityName', 'fundCluster', 'propertyNumber', 'propertyType', 'office', 'ppeClass', 'description', 'accountCode', 'usefulLife', 'dateAcquired', 'quantity', 'unitCost', 'totalCost', 'remarks'];
+  for (const field of fields) {
+    if (oldAsset && oldAsset[field] !== req.body[field]) {
+      await logAssetHistory(req.params.id, field, oldAsset[field], req.body[field]);
+    }
   }
   
-  const db = await dbPromise;
-  const assets = await db.all("SELECT * FROM assets");
-  
-  // Store current database values as original baseline for all assets using property numbers
-  for (const asset of assets) {
-    originalAssetValues.set(asset.propertyNumber, {
-      accumulatedDepreciation: asset.accumulatedDepreciation,
-      netBookValue: asset.netBookValue,
-      totalCost: asset.totalCost,
-      residualValue: asset.residualValue,
-      annualDepreciation: asset.annualDepreciation,
-      usefulLife: asset.usefulLife,
-      dateAcquired: asset.dateAcquired
-    });
-  }
-  
-  originalValuesStored = true; // Set flag to prevent re-storing
-  console.log('Original values stored for', originalAssetValues.size, 'assets using property numbers as keys (FINAL)');
-};
+  res.json({ success: true, message: "Asset updated successfully" });
+});
 
-// Helper function to apply monthly depreciation (extracted for reuse)
-async function applyMonthlyDepreciation(targetDate) {
+app.post("/api/assets/monthly-depreciation", async (req, res) => {
   const db = await dbPromise;
+  const { targetDate } = req.body;
+  
+  console.log('Monthly depreciation request received for targetDate:', targetDate);
   
   try {
     const assets = await db.all("SELECT * FROM assets WHERE status = 'active'");
     console.log('Found assets for depreciation:', assets.length);
     
-    // Store original values if not already stored
+    // Store original values if not already stored (general solution)
     if (originalAssetValues.size === 0) {
       await setOriginalValues();
     }
@@ -843,7 +911,7 @@ async function applyMonthlyDepreciation(targetDate) {
       error: error.message
     };
   }
-}
+});
 
 app.post("/api/assets/monthly-depreciation", async (req, res) => {
   const db = await dbPromise;
